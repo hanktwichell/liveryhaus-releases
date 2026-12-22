@@ -1,0 +1,10 @@
+{
+  "parts": "parts-604",
+  "draft": "alpha-604-early",
+  "files": [
+    "Liveryhaus-0.3.604-win-x64.exe",
+    "Liveryhaus-0.3.604-mac-arm64.dmg",
+    "Liveryhaus-0.3.604-mac-x64.dmg",
+    "Liveryhaus-0.3.604-portable.exe"
+  ]
+}

@@ -1,0 +1,69 @@
+name: Join uploaded parts
+# The build Mac's connection to GitHub is slow per connection but fast over many. So it uploads each
+# download as small parts to a hidden draft (PARTS_TAG). This joins them, checks the SHA-256 the Mac
+# recorded, and attaches the whole files to the hidden release draft (DRAFT_TAG). It publishes nothing.
+# Starts when ops/join.json changes: {"parts": "...", "draft": "...", "files": ["..."]}
+on:
+  push:
+    branches: [claude/project-thread-r73cou]
+    paths: [ops/join.json]
+permissions:
+  contents: write
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      files: ${{ steps.p.outputs.files }}
+      parts: ${{ steps.p.outputs.parts }}
+      draft: ${{ steps.p.outputs.draft }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: |
+          for k in files parts draft; do echo "$k=$(jq -c -r ".$k" ops/join.json)" >> "$GITHUB_OUTPUT"; done
+  join:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        file: ${{ fromJSON(needs.plan.outputs.files) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      FILE: ${{ matrix.file }}
+      PARTS_TAG: ${{ needs.plan.outputs.parts }}
+      DRAFT_TAG: ${{ needs.plan.outputs.draft }}
+    steps:
+      - name: Join and attach
+        run: |
+          set -euo pipefail
+          release() { gh api "repos/$GH_REPO/releases?per_page=30" --jq ".[] | select(.draft and .tag_name == \"$1\") | .id" | head -1; }
+          # name, id and state of every asset; read page by page
+          assets() { for p in 1 2 3 4 5 6 7 8 9 10; do
+            out=$(gh api "repos/$GH_REPO/releases/$1/assets?per_page=100&page=$p" --jq '.[] | "\(.name) \(.id) \(.state)"')
+            [ -n "$out" ] || break; echo "$out"; done; }
+          get() { gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$1"; }
+          # The Mac uploads <file>.sha256 last: "<sha256> <size> <number of parts>".
+          while :; do
+            parts=$(release "$PARTS_TAG" || true); marker=
+            [ -z "$parts" ] || marker=$(assets "$parts" | awk -v n="$FILE.sha256" '$1 == n && $3 == "uploaded" {print $2}' || true)
+            [ -z "$marker" ] || break
+            echo "$(date -u +%T) waiting for $FILE.sha256"; sleep 60
+          done
+          read -r sha size count < <(get "$marker")
+          echo "$FILE: $size bytes in $count parts, sha256 $sha"
+          assets "$parts" | awk -v n="$FILE.part" 'index($1, n) == 1 && $3 == "uploaded"' | sort > list.txt
+          [ "$(wc -l < list.txt)" = "$count" ] || { echo "::error::$(wc -l < list.txt) parts of $count"; exit 1; }
+          mkdir parts
+          awk '{print $1, $2}' list.txt | xargs -P 8 -L 1 bash -c 'set -e; for i in 1 2 3; do gh api -H "Accept: application/octet-stream" "repos/$GH_REPO/releases/assets/$1" > "parts/$0" && exit 0; sleep 5; done; exit 1'
+          for f in parts/*; do cat "$f"; rm "$f"; done > "$FILE"
+          [ "$(stat -c %s "$FILE")" = "$size" ] || { echo "::error::wrong size"; exit 1; }
+          echo "$sha  $FILE" | sha256sum -c -
+          draft=$(release "$DRAFT_TAG"); [ -n "$draft" ]
+          old=$(assets "$draft" | awk -v n="$FILE" '$1 == n {print $2}')
+          [ -z "$old" ] || gh api -X DELETE "repos/$GH_REPO/releases/assets/$old"
+          gh release upload "$DRAFT_TAG" "$FILE"
+          gh api "repos/$GH_REPO/releases/$draft/assets?per_page=100" --jq ".[] | select(.name == \"$FILE\") | \"\(.name) \(.size) \(.state) \(.digest)\"" | tee done.txt
+          grep -q "sha256:$sha" done.txt
