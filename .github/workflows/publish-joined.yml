@@ -1,7 +1,7 @@
 name: Publish a joined release
 # Publishes the hidden draft that join-parts.yml filled, then updates the in-app update feed, the
 # same way the app repo's build does. Starts when ops/publish.json changes:
-# {"parts": "...", "draft": "...", "tag": "...", "label": "...", "stage": "alpha", "files": 4}
+# {"parts": "...", "draft": "...", "tag": "...", "label": "...", "stage": "alpha" or "beta", "files": 4}
 on:
   push:
     branches: [claude/project-thread-tfzlc7]
@@ -98,4 +98,6 @@ jobs:
             gh release upload "$ftag" download-tally.json --clobber
           }
           publish_feed "$stage"
+          # Installed alphas read the alpha feed, so a beta goes there too, or they would never be offered it.
+          if [ "$stage" = beta ]; then publish_feed alpha; fi
           cat feed/latest.yml
