@@ -4,7 +4,7 @@ name: Publish a joined release
 # {"parts": "...", "draft": "...", "tag": "...", "label": "...", "stage": "alpha", "files": 4}
 on:
   push:
-    branches: [claude/project-thread-5wljhw]
+    branches: [claude/project-thread-tfzlc7]
     paths: [ops/publish.json]
 permissions:
   contents: write
