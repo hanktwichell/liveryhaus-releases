@@ -1,10 +1,10 @@
 {
-  "parts": "parts-661",
-  "draft": "draft-661",
+  "parts": "parts-662",
+  "draft": "draft-662",
   "files": [
-    "Liveryhaus-0.4.661-mac-arm64.dmg",
-    "Liveryhaus-0.4.661-mac-x64.dmg",
-    "Liveryhaus-0.4.661-win-x64.exe",
-    "Liveryhaus-0.4.661-portable.exe"
+    "Liveryhaus-0.4.662-mac-arm64.dmg",
+    "Liveryhaus-0.4.662-mac-x64.dmg",
+    "Liveryhaus-0.4.662-win-x64.exe",
+    "Liveryhaus-0.4.662-portable.exe"
   ]
 }

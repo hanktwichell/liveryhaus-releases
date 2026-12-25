@@ -5,7 +5,7 @@ name: Join uploaded parts
 # Starts when ops/join.json changes: {"parts": "...", "draft": "...", "files": ["..."]}
 on:
   push:
-    branches: [claude/project-thread-tfzlc7]
+    branches: [claude/project-thread-4sm74b]
     paths: [ops/join.json]
 permissions:
   contents: write
