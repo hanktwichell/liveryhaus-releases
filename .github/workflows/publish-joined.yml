@@ -1,0 +1,103 @@
+name: Publish a joined release
+# Publishes the hidden draft that join-parts.yml filled, then updates the in-app update feed, the
+# same way the app repo's build does. Starts when ops/publish.json changes:
+# {"parts": "...", "draft": "...", "tag": "...", "label": "...", "stage": "alpha" or "beta", "files": 4}
+on:
+  push:
+    branches: [claude/project-thread-xo8sui]
+    paths: [ops/publish.json]
+permissions:
+  contents: write
+concurrency: publish
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check, publish, and update the feed
+        run: |
+          set -euo pipefail
+          for k in parts draft tag label stage files; do printf -v "$k" '%s' "$(jq -r ".$k" ops/publish.json)"; done
+          release() { gh api "repos/$GH_REPO/releases?per_page=30" --jq ".[] | select(.draft and .tag_name == \"$1\") | .id" | head -1; }
+          get() { gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$1"; }
+          id=$(release "$draft"); [ -n "$id" ] || { echo "::error::no draft $draft"; exit 1; }
+          pid=$(release "$parts"); [ -n "$pid" ]
+          mkdir feed
+          # Not parts: the checksums and the feed's small files.
+          for p in 1 2 3 4 5 6; do
+            gh api "repos/$GH_REPO/releases/$pid/assets?per_page=100&page=$p" --jq '.[] | select(.state == "uploaded" and (.name | test("[.]part[0-9]+$") | not)) | "\(.name) \(.id)"'
+          done > small.txt
+          cat small.txt
+          while read -r n a; do get "$a" > "feed/$n"; done < small.txt
+          mkdir sums; mv feed/*.sha256 sums/
+          [ "$(ls sums | wc -l)" = "$files" ]
+          gh api "repos/$GH_REPO/releases/$id/assets?per_page=100" --jq '.[] | "\(.name) \(.state) \(.digest)"' > assets.txt
+          cat assets.txt
+          [ "$(wc -l < assets.txt)" = "$files" ] || { echo "::error::not $files files"; exit 1; }
+          for s in sums/*; do
+            n=$(basename "$s" .sha256); read -r sha _ < "$s"
+            grep -qxF "$n uploaded sha256:$sha" assets.txt || { echo "::error::$n doesn't match"; exit 1; }
+          done
+          for f in latest.yml latest-mac.yml; do [ -s "feed/$f" ]; done
+          installer=$(sed -n 's/^path: *//p' feed/latest.yml | tr -d "'\"\r")
+          [ -s "feed/$installer.blockmap" ]
+          a=$(gh api "repos/$GH_REPO/releases/$id/assets?per_page=100" --jq ".[] | select(.name == \"$installer\") | .id")
+          get "$a" > "feed/$installer"
+          # The app checks this SHA-512 before it installs an update.
+          sha512=$(sed -n 's/^sha512: *//p' feed/latest.yml | tr -d "'\"\r")
+          [ "$(openssl dgst -sha512 -binary "feed/$installer" | base64 -w0)" = "$sha512" ] || { echo "::error::latest.yml doesn't match the installer"; exit 1; }
+
+          gh api -X PATCH "repos/$GH_REPO/releases/$id" -f tag_name="$tag" -f target_commitish=main -F draft=false -F prerelease=true --jq '"\(.html_url) draft=\(.draft)"'
+          page="https://github.com/$GH_REPO/releases/tag/$tag"
+          for f in feed/latest*.yml; do
+            grep -q '^releasePage:' "$f" || printf 'releaseName: %s\nreleasePage: %s\n' "$label" "$page" >> "$f"
+          done
+          # Oldest first, by version (BSD sort on macOS has no -V).
+          by_version() { perl -e 'sub k { my @v = $_[0] =~ /(\d+)\.(\d+)\.(\d+)/; sprintf "%06d%06d%09d", @v } print sort { k($a) cmp k($b) } <STDIN>'; }
+          publish_feed() {
+            local ftag="update-feed-$1"
+            if ! gh release view "$ftag" >/dev/null 2>&1; then
+              gh release create "$ftag" --prerelease \
+                --title "Update feed ($1)" \
+                --notes "Read by Liveryhaus to find updates. Download builds from the alpha-, beta- or build- releases instead."
+            fi
+            # Download counts of feed files are lost when a file is replaced or deleted, so add them
+            # to download-tally.json on the feed release first (read by the site's analytics hub).
+            # Its "files" map holds each file name's running total. latest.yml downloads are update
+            # checks by installed Windows builds, latest-mac.yml by Mac builds.
+            before=$(gh api "repos/${GH_REPO}/releases/tags/${ftag}" --jq '[.assets[] | {(.name): .download_count}] | add // {}')
+            tally='{"files":{}}'
+            if gh release download "$ftag" -p download-tally.json -O tally.json --clobber 2>/dev/null; then
+              tally=$(jq -c 'if (.files|type) == "object" then . else {"files":{}} end' tally.json 2>/dev/null || echo '{"files":{}}')
+            fi
+            # The installer and block map first, then the .yml files that point at them.
+            gh release upload "$ftag" "feed/$installer" "feed/$installer.blockmap" --clobber
+            gh release upload "$ftag" feed/latest*.yml --clobber
+            # Keep only the newest installer, and the block maps of the last 10 builds (an
+            # installed build fetches its own block map to download only what changed).
+            gh release view "$ftag" --json assets --jq '.assets[].name' | { grep '\.exe$' || true; } | { grep -vxF "$installer" || true; } | while read -r old; do
+              gh release delete-asset "$ftag" "$old" -y
+            done
+            gh release view "$ftag" --json assets --jq '.assets[].name' | { grep '\.exe\.blockmap$' || true; } | by_version \
+              | awk '{a[NR]=$0} END {for (i = 1; i <= NR - 10; i++) print a[i]}' | while read -r old; do
+              gh release delete-asset "$ftag" "$old" -y
+            done
+            # Files now gone, or uploaded again just now, had their counts reset: bank them.
+            after=$(gh api "repos/${GH_REPO}/releases/tags/${ftag}" --jq '[.assets[] | {(.name): .download_count}] | add // {}')
+            echo "$tally" | jq -c --argjson before "$before" --argjson after "$after" \
+              --arg installer "$installer" --arg updated "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+              ([$installer, $installer + ".blockmap", "latest.yml", "latest-mac.yml"]) as $reuploaded
+              | reduce ($before | to_entries[] | select(.key != "download-tally.json")
+                  | select(.key as $k | (($after | has($k)) | not) or ($reuploaded | index($k) != null))) as $e
+                  (.; .files[$e.key] = ((.files[$e.key] // 0) + $e.value))
+              | .updated = $updated' > download-tally.json
+            gh release upload "$ftag" download-tally.json --clobber
+          }
+          publish_feed "$stage"
+          # Installed alphas read the alpha feed, so a beta goes there too, or they would never be offered it.
+          if [ "$stage" = beta ]; then publish_feed alpha; fi
+          cat feed/latest.yml
