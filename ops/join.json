@@ -1,0 +1,10 @@
+{
+  "parts": "parts-1070",
+  "draft": "draft-1070",
+  "files": [
+    "Liveryhaus-0.5.1070-mac-arm64.dmg",
+    "Liveryhaus-0.5.1070-mac-x64.dmg",
+    "Liveryhaus-0.5.1070-win-x64.exe",
+    "Liveryhaus-0.5.1070-portable.exe"
+  ]
+}
