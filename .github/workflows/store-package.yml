@@ -1,0 +1,96 @@
+name: Microsoft Store package
+# Puts a published Windows build into the package the Microsoft Store takes (MSIX). It builds and publishes nothing: the
+# files are the installer's own. It then installs the package on the runner and opens the app once to see that it starts.
+# Starts when ops/store.json changes: {"tag": "release-<n>"}. The package is kept as the run's download for 7 days, only for
+# a full release: betas may not go to the Store, so with a beta's tag this is only a test.
+on:
+  push:
+    branches: [claude/project-thread-acartj]
+    paths: [ops/store.json]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ops
+      - name: Package
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          $tag = (Get-Content ops/store.json | ConvertFrom-Json).tag
+          New-Item -ItemType Directory C:\w, C:\w\pkg\Assets | Out-Null
+          gh release download $tag -R $env:GITHUB_REPOSITORY -p '*-win-x64.exe' -D C:\w
+          $exe = Get-ChildItem C:\w\*-win-x64.exe
+          # The same check as the install command: the file must be the one GitHub has on record.
+          $want = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" --jq ".assets[] | select(.name == `"$($exe.Name)`") | .digest"
+          if ("sha256:" + (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -ne $want) { throw 'The download does not match its checksum' }
+          if ($exe.Name -notmatch '-(\d+\.\d+\.\d+)-win-x64') { throw 'No version in the file name' }
+          # The Store wants four numbers, and the last one must be 0.
+          $version = "$($Matches[1]).0"
+          7z x $exe -oC:\w\nsis -y | Select-Object -Last 3
+          $inner = Get-ChildItem C:\w\nsis -Recurse -Filter 'app-64.*' | Select-Object -First 1
+          7z x $inner.FullName -oC:\w\pkg\app -y | Select-Object -Last 3
+          if (!(Test-Path C:\w\pkg\app\Liveryhaus.exe)) { throw 'No app in the installer' }
+          $cars = @(Get-ChildItem C:\w\pkg\app\resources\fleet\*.glb -ErrorAction SilentlyContinue).Count
+          "3D cars in resources\fleet: $cars"
+          if ($tag -like 'release-*' -and $cars) { throw 'A full release has no such cars' }
+          $icon = 'C:\w\pkg\app\resources\icon.png'
+          $a = 'C:\w\pkg\Assets'
+          magick $icon -resize 50x50 "$a\StoreLogo.png"
+          magick $icon -resize 150x150 "$a\Square150x150Logo.png"
+          magick $icon -resize 300x300 "$a\Square150x150Logo.scale-200.png"
+          magick $icon -resize 44x44 "$a\Square44x44Logo.png"
+          foreach ($n in 16, 24, 32, 48, 256) {
+            magick $icon -trim +repage -resize "${n}x$n" "$a\Square44x44Logo.targetsize-$n.png"
+            # Without these, Windows puts the taskbar icon on a colored square.
+            Copy-Item "$a\Square44x44Logo.targetsize-$n.png" "$a\Square44x44Logo.targetsize-${n}_altform-unplated.png"
+          }
+          magick $icon -resize 150x150 -background none -gravity center -extent 310x150 "$a\Wide310x150Logo.png"
+          (Get-Content ops/store/AppxManifest.xml -Raw).Replace('@VERSION@', $version) | Set-Content C:\w\pkg\AppxManifest.xml -Encoding utf8
+          $sdk = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64\makeappx.exe' | Sort-Object FullName | Select-Object -Last 1 | Split-Path
+          # Only the pictures go into the resource index, not the app's thousands of files.
+          New-Item -ItemType Directory C:\w\pri | Out-Null
+          Copy-Item C:\w\pkg\Assets C:\w\pri -Recurse
+          & "$sdk\makepri.exe" createconfig /cf C:\w\priconfig.xml /dq en-US /o | Out-Null
+          & "$sdk\makepri.exe" new /pr C:\w\pri /cf C:\w\priconfig.xml /mn C:\w\pkg\AppxManifest.xml /of C:\w\pkg\resources.pri /o | Select-Object -Last 3
+          $msix = "C:\w\Liveryhaus-$version-store-x64.msix"
+          & "$sdk\makeappx.exe" pack /d C:\w\pkg /p $msix /o | Select-Object -Last 3
+          "{0}: {1:N0} MB" -f $msix, ((Get-Item $msix).Length / 1MB)
+          "MSIX=$msix" >> $env:GITHUB_ENV; "SDK=$sdk" >> $env:GITHUB_ENV; "TAG=$tag" >> $env:GITHUB_ENV; "VERSION=$version" >> $env:GITHUB_ENV
+      - name: Install it and open the app
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          # Signed with a throwaway certificate that only this runner trusts. The Store signs the real one, so that stays unsigned.
+          $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=CF850362-AB7B-4D84-8379-651ACD2E7D32' -KeyUsage DigitalSignature -CertStoreLocation Cert:\CurrentUser\My -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+          Export-Certificate $cert -FilePath C:\w\t.cer | Out-Null
+          Import-Certificate C:\w\t.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          Copy-Item $env:MSIX C:\w\test.msix
+          & "$env:SDK\signtool.exe" sign /fd SHA256 /sha1 $cert.Thumbprint C:\w\test.msix
+          # The app's own build check: it opens hidden, writes what it saw, and quits. It sends no usage counts.
+          [Environment]::SetEnvironmentVariable('LIVERYHAUS_SMOKE_TEST', 'C:\w\seen.json', 'User')
+          Add-AppxPackage C:\w\test.msix
+          $p = Get-AppxPackage Liveryhaus.Liveryhaus
+          "$($p.PackageFullName) $($p.Status)"
+          Start-Process "shell:AppsFolder\$($p.PackageFamilyName)!Liveryhaus"
+          for ($i = 0; $i -lt 60 -and !(Test-Path C:\w\seen.json); $i++) { Start-Sleep 3 }
+          if (!(Test-Path C:\w\seen.json)) { Get-Process Liveryhaus -ErrorAction SilentlyContinue | Format-Table Id, Path; throw 'The app did not open' }
+          Start-Sleep 1
+          $seen = Get-Content C:\w\seen.json -Raw; $seen
+          $s = $seen | ConvertFrom-Json
+          if (!$s.packaged -or $s.ui -lt 50 -or "$($s.version).0" -ne $env:VERSION) { throw 'The app opened, but its window is empty or the version is wrong' }
+      - name: Keep the package
+        if: startsWith(env.TAG, 'release-')
+        uses: actions/upload-artifact@v4
+        with:
+          name: store-package
+          path: ${{ env.MSIX }}
+          compression-level: 0
+          retention-days: 7
